@@ -225,7 +225,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <div style="font-size:12px; font-family:monospace; color:var(--text-muted); display:flex; gap:12px;">
           <span>FPS: <b id="fpsVal" style="color:#fff;">0</b></span>
           <span>دست: <b id="handVal" style="color:#fff;">---</b></span>
-          <span>بافر: <b id="bufVal" style="color:#fff;">--</b></span>
+          <span>وضعیت: <b id="bufVal" style="color:#fff;">--</b></span>
         </div>
       </div>
     </div>
@@ -254,8 +254,21 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     let token = localStorage.getItem("signai_token") || null;
     let ws = null;
     let loopActive = false;
-    let captureInProgress = false;
-    let timerId = null;
+    let isSending = false;
+    let sendIntervalTimer = null;
+
+    // پارامترهای منطبق با فرانت اصلی
+    const TARGET_FPS = 12;
+    const HOLD_REQUIRED_MS = 450;
+    const COOLDOWN_SAME_GESTURE_MS = 800;
+
+    const stability = {
+      candidate: null,
+      firstSeenAt: 0,
+      lastCommittedAt: 0,
+      lastCommittedGesture: null
+    };
+
     let frameCounter = 0;
     let lastFpsTime = performance.now();
 
@@ -266,6 +279,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const authErr   = document.getElementById("authErr");
     const authOk    = document.getElementById("authOk");
     const verifyErr = document.getElementById("verifyErr");
+
+    const wsDot        = document.getElementById("wsDot");
+    const wsStatusText = document.getElementById("wsStatusText");
+    const preview      = document.getElementById("preview");
+    const outputBox    = document.getElementById("outputBox");
+    const modeSelect   = document.getElementById("modeSelect");
 
     window.addEventListener("DOMContentLoaded", () => {
       if (token) {
@@ -431,15 +450,22 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       switchAuthTab("login");
     }
 
-    const wsDot = document.getElementById("wsDot");
-    const wsStatusText = document.getElementById("wsStatusText");
-    const preview = document.getElementById("preview");
-    const outputBox = document.getElementById("outputBox");
-    const modeSelect = document.getElementById("modeSelect");
-
     function setWsState(state, text) {
       wsDot.className = "status-dot " + (state === "ok" ? "connected" : state === "err" ? "error" : "");
       wsStatusText.innerText = text;
+    }
+
+    function commitGesture(label, currentMode) {
+      if (outputBox.querySelector('.placeholder')) outputBox.innerHTML = '';
+      
+      if (currentMode === "spelling") {
+        outputBox.innerText += label;
+      } else {
+        const words = outputBox.innerText.trim().split(/\s+/);
+        // جلوگیری از ثبت کلمات متوالی تکراری
+        if (words[words.length - 1] === label) return;
+        outputBox.innerText = outputBox.innerText ? `${outputBox.innerText} ${label}` : label;
+      }
     }
 
     function startInferenceLoop() {
@@ -461,7 +487,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         document.getElementById("btnStart").disabled = true;
         document.getElementById("btnStop").disabled = false;
         loopActive = true;
-        tickStream();
+        
+        // ارسال منظم فریم با نرخ TARGET_FPS (12 FPS)
+        sendIntervalTimer = setInterval(sendFrameFromEsp, Math.round(1000 / TARGET_FPS));
       };
 
       ws.onmessage = (event) => {
@@ -469,23 +497,60 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
           const res = JSON.parse(event.data);
           if (res.hand_mode) document.getElementById("handVal").innerText = res.hand_mode;
           
+          if (res.action === "idle") {
+            document.getElementById("bufVal").innerText = "انتظار دست";
+            stability.candidate = null;
+            return;
+          }
+
           if (res.action === "buffering") {
-            document.getElementById("bufVal").innerText = `${res.frames_collected}/${res.frames_required}`;
+            document.getElementById("bufVal").innerText = `${res.frames_collected || 0}/${res.frames_required || 0}`;
             return;
           } else {
             document.getElementById("bufVal").innerText = "آماده";
           }
 
-          if (res.action && !["idle", "buffering", "uncertain", "invalid_frame"].includes(res.action.trim())) {
-            appendChar(res.action);
+          if (res.action === "uncertain" || res.action === "invalid_frame") {
+            stability.candidate = null;
+            return;
+          }
+
+          if (res.action) {
+            const detected = String(res.action).toUpperCase().trim();
+            const now = performance.now();
+
+            if (mode === "talking") {
+              commitGesture(detected, "talking");
+              return;
+            }
+
+            // منطق کنترل پایداری برای حالت Spelling
+            if (stability.candidate !== detected) {
+              stability.candidate = detected;
+              stability.firstSeenAt = now;
+              return;
+            }
+
+            const heldTime = now - stability.firstSeenAt;
+            if (heldTime >= HOLD_REQUIRED_MS) {
+              const isSame = (stability.lastCommittedGesture === detected);
+              const timeSinceLast = now - stability.lastCommittedAt;
+
+              if (!isSame || timeSinceLast >= COOLDOWN_SAME_GESTURE_MS) {
+                commitGesture(detected, "spelling");
+                stability.lastCommittedGesture = detected;
+                stability.lastCommittedAt = now;
+                stability.firstSeenAt = now;
+              }
+            }
           }
         } catch (e) {
-          if (typeof event.data === "string" && event.data.length > 0) appendChar(event.data);
+          console.error("WS Parse Err:", e);
         }
       };
 
       ws.onerror = (err) => {
-        setWsState("err", "خطا در احراز سوکت");
+        setWsState("err", "خطا در سوکت");
       };
 
       ws.onclose = (ev) => {
@@ -498,44 +563,60 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       };
     }
 
-    async function tickStream() {
-      if (!loopActive) return;
+    let currentObjectUrl = null;
 
-      if (!captureInProgress && ws && ws.readyState === WebSocket.OPEN) {
-        captureInProgress = true;
-        try {
-          const res = await fetch("/capture?t=" + Date.now(), { cache: "no-store" });
-          if (res.ok) {
-            const blob = await res.blob();
-            preview.src = URL.createObjectURL(blob);
-            ws.send(blob);
+    async function sendFrameFromEsp() {
+      if (!loopActive || isSending) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (ws.bufferedAmount > 64 * 1024) return; // جلوگیری از افت نرخ و تجمع فریم در بافر کلاینت
 
-            frameCounter++;
-            const now = performance.now();
-            if (now - lastFpsTime >= 1000) {
-              document.getElementById("fpsVal").innerText = frameCounter;
-              frameCounter = 0;
-              lastFpsTime = now;
-            }
+      isSending = true;
+      try {
+        const res = await fetch("/capture?t=" + Date.now(), { cache: "no-store" });
+        if (res.ok) {
+          const blob = await res.blob();
+          
+          if (currentObjectUrl) {
+            URL.revokeObjectURL(currentObjectUrl);
           }
-        } catch (err) {
-          console.warn("Frame drop:", err);
-        } finally {
-          captureInProgress = false;
-        }
-      }
+          currentObjectUrl = URL.createObjectURL(blob);
+          preview.src = currentObjectUrl;
 
-      if (loopActive) timerId = setTimeout(tickStream, 85);
+          ws.send(blob);
+
+          frameCounter++;
+          const now = performance.now();
+          if (now - lastFpsTime >= 1000) {
+            document.getElementById("fpsVal").innerText = frameCounter;
+            frameCounter = 0;
+            lastFpsTime = now;
+          }
+        }
+      } catch (err) {
+        console.warn("Capture drop:", err);
+      } finally {
+        isSending = false;
+      }
     }
 
     function stopInferenceLoop() {
       loopActive = false;
-      if (timerId) clearTimeout(timerId);
+      if (sendIntervalTimer) {
+        clearInterval(sendIntervalTimer);
+        sendIntervalTimer = null;
+      }
       if (ws) {
         const old = ws;
         ws = null;
         old.close();
       }
+      
+      if (currentObjectUrl) {
+        URL.revokeObjectURL(currentObjectUrl);
+        currentObjectUrl = null;
+      }
+
+      stability.candidate = null;
       document.getElementById("btnStart").disabled = false;
       document.getElementById("btnStop").disabled = true;
       document.getElementById("fpsVal").innerText = "0";
@@ -543,11 +624,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       document.getElementById("bufVal").innerText = "--";
     }
 
-    function appendChar(val) {
-      if (outputBox.querySelector('.placeholder')) outputBox.innerHTML = '';
-      outputBox.innerText += (modeSelect.value === "talking" ? " " : "") + val;
-    }
-    function addSpace() { appendChar(' '); }
+    function addSpace() { commitGesture(" ", "talking"); }
     function removeLastChar() {
       if (outputBox.querySelector('.placeholder')) return;
       outputBox.innerText = outputBox.innerText.trimEnd().slice(0, -1);
@@ -591,6 +668,7 @@ static esp_err_t capture_handler(httpd_req_t *req)
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  httpd_resp_set_hdr(req, "Connection", "close");
 
   esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
   esp_camera_fb_return(fb);
@@ -655,8 +733,10 @@ bool initCamera()
 
   config.xclk_freq_hz = 20000000;
   config.pixel_format = PIXFORMAT_JPEG;
-  config.frame_size = FRAMESIZE_QVGA;
-  config.jpeg_quality = 12;
+  
+  // رزولوشن VGA (640x480) منطبق با وب‌کم فرانت و دقت بالای تشخیص لندمارک‌های دست
+  config.frame_size = FRAMESIZE_VGA;
+  config.jpeg_quality = 10; // فشرده‌سازی بسیار کمتر جهت شفافیت لبه‌ها
   config.fb_count = 2;
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.grab_mode = CAMERA_GRAB_LATEST;
@@ -672,7 +752,23 @@ bool initCamera()
   if (s != NULL)
   {
     s->set_vflip(s, 1);
-    s->set_hmirror(s, 0);
+    // mirror افقی: مدل دست چپ/راست را مثل فرانت‌آند درست تطبیق می‌دهد
+    s->set_hmirror(s, 1);
+
+    // تنظیمات سخت‌افزاری پردازش تصویر (کالیبراسیون سنسور)
+    s->set_brightness(s, 0);
+    s->set_contrast(s, 1);       // کنتراست بالاتر برای تمایز بهتر دست از پس‌زمینه
+    s->set_saturation(s, 1);     // زنده بودن رنگ پوست
+    s->set_whitebal(s, 1);       // تنظیم خودکار تعادل سفیدی
+    s->set_awb_gain(s, 1);
+    s->set_wb_mode(s, 0);        // Auto WB
+    s->set_exposure_ctrl(s, 1);  // کنترل اکسپوژر خودکار
+    s->set_aec2(s, 1);
+    s->set_gain_ctrl(s, 1);
+    s->set_bpc(s, 1);            // حذف پیکسل‌های سوخته/نویز
+    s->set_wpc(s, 1);
+    s->set_raw_gma(s, 1);        // تصحیح گاما
+    s->set_lenc(s, 1);           // تصحیح نور حاشیه لنز
   }
   return true;
 }
@@ -681,6 +777,7 @@ void setup()
 {
   Serial.begin(115200);
   delay(1000);
+  Wire.end(); 
   Serial.println("\n[SYSTEM] Starting SignAI on ESP32-S3...");
 
   Wire.begin(OLED_SDA, OLED_SCL);
