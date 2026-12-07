@@ -87,11 +87,9 @@ class TalkingPredictor:
                 len(self.actions),
             )
             if len(self.actions) > model_num_classes:
-
                 self.actions = self.actions[:model_num_classes]
                 logger.warning("Truncated actions list to first %d items: %s", model_num_classes, self.actions)
             elif len(self.actions) < model_num_classes:
-
                 missing_count = model_num_classes - len(self.actions)
                 self.actions.extend([f"class_{i}" for i in range(len(self.actions), model_num_classes)])
                 logger.warning("Padded missing classes with generic names: %s", self.actions)
@@ -101,7 +99,6 @@ class TalkingPredictor:
                 f"Model input_size mismatch. Model expects {input_size}, but pipeline extracts {TOTAL_FEATURES}"
             )
 
-        # ۳. مقداردهی مدل
         model = SignLanguageBiLSTM(
             input_size=input_size,
             hidden_size=hidden_size,
@@ -129,27 +126,26 @@ class TalkingPredictor:
 
         mirrored_sequence = np.stack([mirror_keypoints(frame) for frame in sequence])
 
-        tensor_original = torch.from_numpy(sequence).unsqueeze(0).to(self.device)
-        tensor_mirrored = torch.from_numpy(mirrored_sequence).unsqueeze(0).to(self.device)
+       
+        batch = np.stack([sequence, mirrored_sequence])
+        batch_tensor = torch.from_numpy(batch).to(self.device)
 
-        probs_original = F.softmax(self.model(tensor_original), dim=1)[0]
-        probs_mirrored = F.softmax(self.model(tensor_mirrored), dim=1)[0]
+        logits = self.model(batch_tensor)
+        probs = F.softmax(logits, dim=1)
+
+
+        avg_probs = probs.mean(dim=0)
 
         topk = min(2, len(self.actions))
+        vals, idxs = torch.topk(avg_probs, topk)
 
-        orig_vals, orig_idx = torch.topk(probs_original, topk)
-        mirr_vals, mirr_idx = torch.topk(probs_mirrored, topk)
+        best_conf = float(vals[0].item())
+        best_idx = int(idxs[0].item())
+        margin = float((vals[0] - vals[1]).item()) if topk > 1 else best_conf
 
-        if orig_vals[0] >= mirr_vals[0]:
-            best_conf = float(orig_vals[0].item())
-            best_idx = int(orig_idx[0].item())
-            margin = float((orig_vals[0] - orig_vals[1]).item()) if topk > 1 else best_conf
-            hand_mode = "original"
-        else:
-            best_conf = float(mirr_vals[0].item())
-            best_idx = int(mirr_idx[0].item())
-            margin = float((mirr_vals[0] - mirr_vals[1]).item()) if topk > 1 else best_conf
-            hand_mode = "mirrored"
+        orig_top_conf = float(probs[0, best_idx].item())
+        mirr_top_conf = float(probs[1, best_idx].item())
+        hand_mode = "original" if orig_top_conf >= mirr_top_conf else "mirrored"
 
         if best_conf >= settings.confidence_threshold and margin >= settings.margin_threshold:
             action = self.actions[best_idx]
